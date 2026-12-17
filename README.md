@@ -6,13 +6,11 @@
 
 ## 安全边界
 
-只处理白名单路径：
-
 - 当前用户 `%TEMP%`
-- `C:\Windows\Temp`（需要管理员权限）
-- `C:\Windows\SoftwareDistribution\Download`（需要管理员权限）
-- Explorer 的 `thumbcache_*.db` / `iconcache_*.db`
-- 回收站仅扫描；v0.1 不自动清空
+- `C:\Windows\Temp`（需要管理员）
+- `C:\Windows\SoftwareDistribution\Download`（需要管理员）
+- Explorer `thumbcache_*.db` / `iconcache_*.db`
+- 回收站：v0.2 `--apply` 时通过 Shell API `SHEmptyRecycleBinW` 清空
 
 绝不自动处理：`System32`、`WinSxS`、`Installer`、`Program Files`、用户文档等。
 
@@ -27,12 +25,15 @@
     win-disk-reclaim
     win-disk-reclaim --only user_temp,thumb_cache
 
-确认后真正清理：
+报告格式：
+
+    win-disk-reclaim --format json
+    win-disk-reclaim --format markdown --output reclaim.md
+
+确认后清理：
 
     win-disk-reclaim --apply
     win-disk-reclaim --apply --yes
-
-建议先在非管理员 CMD 下干跑；清理 `Windows\Temp` 和更新缓存时再以管理员运行。
 
 ## 测试
 

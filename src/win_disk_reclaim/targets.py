@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -28,11 +29,23 @@ class TargetStats:
     bytes_total: int
     errors: int
     exists: bool
+    requires_admin: bool = False
 
 
 def _env_path(name: str, fallback: str) -> Path:
     value = os.environ.get(name)
     return Path(value) if value else Path(fallback)
+
+
+def is_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
 
 
 def get_targets() -> List[Target]:
@@ -41,45 +54,11 @@ def get_targets() -> List[Target]:
     system_root = _env_path("SystemRoot", "C:\\Windows")
 
     return [
-        Target(
-            key="user_temp",
-            name="User TEMP",
-            root=user_temp,
-            description="Current user temporary files",
-            risk="safe",
-        ),
-        Target(
-            key="windows_temp",
-            name="Windows Temp",
-            root=system_root / "Temp",
-            description="System temporary files",
-            risk="caution",
-            requires_admin=True,
-        ),
-        Target(
-            key="update_download",
-            name="Windows Update Download Cache",
-            root=system_root / "SoftwareDistribution" / "Download",
-            description="Downloaded Windows Update packages",
-            risk="caution",
-            requires_admin=True,
-        ),
-        Target(
-            key="thumb_cache",
-            name="Explorer Thumbnail/Icon Cache",
-            root=local_app / "Microsoft" / "Windows" / "Explorer",
-            description="Only thumbcache_*.db and iconcache_*.db files",
-            risk="caution",
-            file_patterns=("thumbcache_*.db", "iconcache_*.db"),
-        ),
-        Target(
-            key="recycle_bin",
-            name="Recycle Bin",
-            root=Path("C:\\$Recycle.Bin"),
-            description="Recycle Bin storage (scan only in v0.1)",
-            risk="caution",
-            requires_admin=True,
-        ),
+        Target("user_temp", "User TEMP", user_temp, "Current user temporary files", "safe"),
+        Target("windows_temp", "Windows Temp", system_root / "Temp", "System temporary files", "caution", True),
+        Target("update_download", "Windows Update Download Cache", system_root / "SoftwareDistribution" / "Download", "Downloaded Windows Update packages", "caution", True),
+        Target("thumb_cache", "Explorer Thumbnail/Icon Cache", local_app / "Microsoft" / "Windows" / "Explorer", "Only thumbcache_*.db and iconcache_*.db", "caution", False, ("thumbcache_*.db", "iconcache_*.db")),
+        Target("recycle_bin", "Recycle Bin", Path("C:\\$Recycle.Bin"), "Recycle Bin storage (emptied via Shell API in v0.2)", "caution", True),
     ]
 
 
@@ -88,24 +67,18 @@ def is_protected_root(path: Path) -> bool:
         resolved = path.resolve()
     except OSError:
         return True
-
     parts = [p.lower() for p in resolved.parts]
     if len(parts) < 2:
         return True
-
     protected_anywhere = {"system32", "syswow64", "winsxs", "installer"}
     if any(part in protected_anywhere for part in parts):
         return True
-
     if len(parts) == 2 and parts[1] == "windows":
         return True
-
     if any(part in {"program files", "program files (x86)"} for part in parts):
         return True
-
     if len(parts) == 2 and parts[1] == "users":
         return True
-
     return False
 
 
@@ -118,21 +91,9 @@ def _match_patterns(name: str, patterns: Tuple[str, ...]) -> bool:
 
 
 def walk_stats(root: Path, patterns: Tuple[str, ...] = ()) -> TargetStats:
-    files = 0
-    total = 0
-    errors = 0
-
+    files = total = errors = 0
     if not root.exists():
-        return TargetStats(
-            key="",
-            name="",
-            root=str(root),
-            files=0,
-            bytes_total=0,
-            errors=0,
-            exists=False,
-        )
-
+        return TargetStats("", "", str(root), 0, 0, 0, False)
     stack: List[Path] = [root]
     while stack:
         current = stack.pop()
@@ -152,40 +113,39 @@ def walk_stats(root: Path, patterns: Tuple[str, ...] = ()) -> TargetStats:
                         errors += 1
         except OSError:
             errors += 1
-
-    return TargetStats(
-        key="",
-        name="",
-        root=str(root),
-        files=files,
-        bytes_total=total,
-        errors=errors,
-        exists=True,
-    )
+    return TargetStats("", "", str(root), files, total, errors, True)
 
 
 def scan_target(target: Target) -> TargetStats:
     stats = walk_stats(target.root, target.file_patterns)
     stats.key = target.key
     stats.name = target.name
+    stats.requires_admin = target.requires_admin
     return stats
 
 
+def empty_recycle_bin() -> Dict[str, int]:
+    if sys.platform != "win32":
+        return {"removed_files": 0, "removed_bytes": 0, "failed": 1, "supported": 0}
+    try:
+        import ctypes
+
+        res = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 0x1 | 0x2 | 0x4)
+        if res == 0:
+            return {"removed_files": -1, "removed_bytes": 0, "failed": 0, "supported": 1}
+        return {"removed_files": 0, "removed_bytes": 0, "failed": 1, "supported": 1}
+    except Exception:
+        return {"removed_files": 0, "removed_bytes": 0, "failed": 1, "supported": 1}
+
+
 def clean_target(target: Target) -> Dict[str, int]:
+    if target.key == "recycle_bin":
+        return empty_recycle_bin()
     if is_protected_root(target.root):
         raise ValueError("Refusing to clean protected path: {}".format(target.root))
-
-    removed_files = 0
-    removed_bytes = 0
-    failed = 0
-
+    removed_files = removed_bytes = failed = 0
     if not target.root.exists():
-        return {
-            "removed_files": 0,
-            "removed_bytes": 0,
-            "failed": 0,
-        }
-
+        return {"removed_files": 0, "removed_bytes": 0, "failed": 0}
     dirs: List[Path] = []
     for dirpath, _dirnames, filenames in os.walk(str(target.root), topdown=False):
         p = Path(dirpath)
@@ -204,17 +164,10 @@ def clean_target(target: Target) -> Dict[str, int]:
                 removed_bytes += size
             except OSError:
                 failed += 1
-
     for d in dirs:
         try:
-            if any(d.iterdir()):
-                continue
-            d.rmdir()
+            if not any(d.iterdir()):
+                d.rmdir()
         except OSError:
             pass
-
-    return {
-        "removed_files": removed_files,
-        "removed_bytes": removed_bytes,
-        "failed": failed,
-    }
+    return {"removed_files": removed_files, "removed_bytes": removed_bytes, "failed": failed}

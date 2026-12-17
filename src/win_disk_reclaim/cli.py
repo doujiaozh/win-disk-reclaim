@@ -4,18 +4,11 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional
 
-from .targets import clean_target, get_targets, scan_target
-
-
-def human_bytes(n: int) -> str:
-    value = float(n)
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if value < 1024.0 or unit == "TB":
-            return "{:.2f} {}".format(value, unit)
-        value /= 1024.0
-    return "{} B".format(n)
+from .report import format_json, format_markdown, format_text
+from .targets import clean_target, get_targets, is_admin, scan_target
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -23,84 +16,84 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="win-disk-reclaim",
         description="Scan whitelisted Windows disk cleanup targets. Dry-run by default.",
     )
-    parser.add_argument(
-        "--apply",
-        action="store_true",
-        help="Actually delete files in whitelisted targets.",
-    )
-    parser.add_argument(
-        "--yes",
-        action="store_true",
-        help="Skip interactive confirmation when used with --apply.",
-    )
-    parser.add_argument(
-        "--only",
-        default="",
-        help="Comma-separated target keys to process, e.g. user_temp,thumb_cache",
-    )
+    parser.add_argument("--apply", action="store_true", help="Delete whitelisted targets.")
+    parser.add_argument("--yes", action="store_true", help="Skip confirmation with --apply.")
+    parser.add_argument("--only", default="", help="Comma-separated target keys.")
+    parser.add_argument("--format", choices=["text", "json", "markdown"], default="text")
+    parser.add_argument("--output", help="Write report to file")
     args = parser.parse_args(argv)
 
     targets = get_targets()
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
         targets = [t for t in targets if t.key in wanted]
-
     if not targets:
         print("No matching targets.")
         return 1
 
-    print("Mode: {}".format("APPLY" if args.apply else "DRY-RUN"))
-    print("")
-    results = []
+    admin = is_admin()
+    stats_list: List[Dict[str, object]] = []
     grand_total = 0
     for target in targets:
         stats = scan_target(target)
         grand_total += stats.bytes_total
-        results.append(stats)
-        print("[{}] {} ({})".format(target.key, target.name, target.risk))
-        print("  path: {}".format(stats.root))
-        print("  exists: {}".format(stats.exists))
-        print("  files: {}  size: {}  errors: {}".format(
-            stats.files, human_bytes(stats.bytes_total), stats.errors
-        ))
+        stats_list.append({
+            "key": stats.key, "name": stats.name, "root": stats.root,
+            "files": stats.files, "bytes_total": stats.bytes_total,
+            "errors": stats.errors, "exists": stats.exists,
+            "risk": target.risk, "requires_admin": target.requires_admin,
+        })
 
-    print("")
-    print("Total reclaimable (dry-run): {}".format(human_bytes(grand_total)))
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    clean_results: List[Dict[str, object]] = []
 
-    if not args.apply:
-        print("Dry-run only. Re-run with --apply to delete whitelisted files.")
-        return 0
+    if args.apply:
+        if not args.yes:
+            answer = input("Type YES to delete whitelisted targets: ")
+            if answer.strip() != "YES":
+                print("Aborted.")
+                return 1
+        for target in targets:
+            if target.requires_admin and not admin and target.key != "recycle_bin":
+                clean_results.append({
+                    "key": target.key, "status": "skipped",
+                    "removed_files": 0, "removed_bytes": 0, "failed": 0,
+                    "note": "requires admin",
+                })
+                continue
+            try:
+                res = clean_target(target)
+            except ValueError as exc:
+                clean_results.append({
+                    "key": target.key, "status": "refused",
+                    "removed_files": 0, "removed_bytes": 0, "failed": 0,
+                    "note": str(exc),
+                })
+                continue
+            status = "ok" if res["failed"] == 0 else "partial"
+            note = ""
+            if target.key == "recycle_bin" and not res.get("supported", 1):
+                status = "unsupported"
+                note = "shell recycle bin API unavailable"
+            clean_results.append({
+                "key": target.key, "status": status,
+                "removed_files": res["removed_files"],
+                "removed_bytes": res["removed_bytes"],
+                "failed": res["failed"], "note": note,
+            })
 
-    if not args.yes:
-        answer = input("Type YES to delete whitelisted files: ")
-        if answer.strip() != "YES":
-            print("Aborted.")
-            return 1
+    if args.format == "json":
+        payload = format_json(mode, admin, stats_list, clean_results, grand_total)
+    elif args.format == "markdown":
+        payload = format_markdown(mode, admin, stats_list, clean_results, grand_total)
+    else:
+        payload = format_text(mode, admin, stats_list, clean_results, grand_total)
 
-    print("")
-    print("Cleaning...")
-    total_removed = 0
-    total_failed = 0
-    for target in targets:
-        if target.key == "recycle_bin":
-            print("[{}] skipped in v0.1 (scan only)".format(target.key))
-            continue
-        try:
-            res = clean_target(target)
-        except ValueError as exc:
-            print("[{}] refused: {}".format(target.key, exc))
-            continue
-        total_removed += res["removed_bytes"]
-        total_failed += res["failed"]
-        print("[{}] removed {} files, {}, failed {}".format(
-            target.key,
-            res["removed_files"],
-            human_bytes(res["removed_bytes"]),
-            res["failed"],
-        ))
-
-    print("")
-    print("Removed: {}  Failed files: {}".format(human_bytes(total_removed), total_failed))
+    if args.output:
+        Path(args.output).write_text(payload, encoding="utf-8")
+        print("Wrote report to {}".format(args.output))
+    else:
+        print(payload)
     return 0
 
 
